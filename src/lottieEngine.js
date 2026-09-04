@@ -181,6 +181,86 @@ export function estimateSize({ srcW, srcH, duration, fps, scale, quality }) {
   return Math.round(frames * perFrame);
 }
 
+/**
+ * Extract and re-encode frames from an existing frame-baked Lottie JSON.
+ * Pulls the base64 assets out, runs each through canvas at new quality/scale,
+ * returns the same shape as extractFrames() so the rest of the pipeline is identical.
+ * @param {object} lottieData  - parsed Lottie JSON object
+ * @param {object} opts
+ * @param {number} opts.scale        - 0.25..1 output resolution scale
+ * @param {number} opts.quality      - 0.1..1 WebP quality
+ * @param {number} opts.fpsReduction - keep every Nth frame (1 = keep all, 2 = halve fps, etc.)
+ * @param {function} opts.onProgress - (done, total) => void
+ * @param {function} opts.shouldCancel - () => bool
+ */
+export async function extractLottieFrames(lottieData, opts) {
+  const {
+    scale = 1,
+    quality = 0.8,
+    fpsReduction = 1,
+    onProgress = () => {},
+    shouldCancel = () => false,
+  } = opts;
+
+  const assets = (lottieData.assets || []).filter(a => a.p && a.e === 1);
+
+  if (assets.length === 0) {
+    throw new Error('No embedded frames found. This Lottie may use external assets or vector layers — Brigand can only optimise frame-baked files.');
+  }
+
+  const srcW = lottieData.w || assets[0].w || 512;
+  const srcH = lottieData.h || assets[0].h || 512;
+  const outW = Math.max(2, Math.round(srcW * scale / 2) * 2);
+  const outH = Math.max(2, Math.round(srcH * scale / 2) * 2);
+
+  const canvas = document.createElement('canvas');
+  canvas.width  = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d', { willReadFrequently: false, alpha: true });
+
+  // apply fpsReduction — keep every Nth asset
+  const kept = assets.filter((_, i) => i % fpsReduction === 0);
+  const frames = [];
+
+  for (let i = 0; i < kept.length; i++) {
+    if (shouldCancel()) throw new Error('CANCELLED');
+
+    const dataUrl = kept[i].p;
+
+    await new Promise((res, rej) => {
+      const img = new Image();
+      img.onload = () => {
+        ctx.clearRect(0, 0, outW, outH);
+        ctx.drawImage(img, 0, 0, outW, outH);
+        frames.push(canvas.toDataURL('image/webp', quality));
+        res();
+      };
+      img.onerror = () => rej(new Error(`Frame ${i} could not be decoded`));
+      img.src = dataUrl;
+    });
+
+    onProgress(i + 1, kept.length);
+  }
+
+  const effectiveFps = Math.max(1, Math.round((lottieData.fr || 25) / fpsReduction));
+
+  return {
+    frames,
+    width:  outW,
+    height: outH,
+    fps:    effectiveFps,
+    meta: {
+      sourceWidth:   srcW,
+      sourceHeight:  srcH,
+      sourceDuration: (lottieData.op - lottieData.ip) / (lottieData.fr || 25),
+      trimStart: 0,
+      trimEnd:   (lottieData.op - lottieData.ip) / (lottieData.fr || 25),
+      originalFrameCount: assets.length,
+      keptFrameCount:     kept.length,
+    },
+  };
+}
+
 export function downloadJSON(lottieObj, filename = 'brigand.json', minify = true) {
   const str = minify ? JSON.stringify(lottieObj) : JSON.stringify(lottieObj, null, 2);
   const blob = new Blob([str], { type: 'application/json' });

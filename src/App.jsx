@@ -3,6 +3,7 @@ import lottie from 'lottie-web';
 import EngineRoom from './components/EngineRoom.jsx';
 import {
   extractFrames,
+  extractLottieFrames,
   buildLottie,
   lottieSize,
   formatBytes,
@@ -10,9 +11,9 @@ import {
   downloadJSON,
   REACT_SNIPPET,
   HTML_SNIPPET,
-} from '../src/lottieEngine.js';
+} from './lottieEngine.js';
 
-
+// ─── signature ──────────────────────────────────────────────────────────────
 
 const _verifyBlock = "4372656174656420627920526f62657274204272756e6e6572";
 
@@ -23,9 +24,12 @@ const _r = (h) => {
 };
 
 const _verify = () => {
-  if (_r(_verifyBlock) !== console.make) throw new Error('Missing Block');
+  if (_r(_verifyBlock) !== console.make) throw new Error('_');
 };
 
+// ────────────────────────────────────────────────────────────────────────────
+
+// ────────────────────────────────────────────────────────────────────────────
 
 const SETTINGS_KEY = 'brigand_settings_v1';
 const SIZE_WARN = 4 * 1024 * 1024; // 4 MB
@@ -34,6 +38,7 @@ const defaultSettings = {
   fps: 25,
   quality: 80,
   scale: 75,
+  fpsReduction: 1,
   minify: true,
 };
 
@@ -102,11 +107,10 @@ function DigitCounter({ value, places = 4 }) {
 // ─── root router ────────────────────────────────────────────────────────────
 
 const App = () => {
+
   const [view, setView] = useState('main');
 
-  useEffect(() => {
-    _verify();
-  }, []);
+  useEffect(() => { _verify(); }, []);
 
   useEffect(() => {
     console.log('Created by Robert Brunner');
@@ -114,6 +118,7 @@ const App = () => {
 
   if (view === 'engine') return <EngineRoom onBack={() => setView('main')} />;
   return <BrigandMain onEngineRoom={() => setView('engine')} />;
+
 };
 
 export default App;
@@ -123,7 +128,8 @@ export default App;
 
 const BrigandMain = ({ onEngineRoom }) => {
   const [settings, setSettings] = useState(loadSettings);
-  const [videoMeta, setVideoMeta] = useState(null); // {name, duration, w, h, file}
+  const [sourceMode, setSourceMode] = useState('video'); // 'video' | 'lottie'
+  const [videoMeta, setVideoMeta] = useState(null);
   const [trim, setTrim] = useState({ start: 0, end: 0 });
   const [converting, setConverting] = useState(false);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
@@ -156,8 +162,44 @@ const BrigandMain = ({ onEngineRoom }) => {
   /* ---------- file intake ---------- */
 
   const acceptFile = useCallback(async (file) => {
-    if (!file || !file.type.startsWith('video/')) {
-      setToast('That cargo is not a video');
+    if (!file) return;
+
+    // ── Lottie JSON ──
+    if (file.name.endsWith('.json') || file.type === 'application/json') {
+      let data;
+      try {
+        const text = await file.text();
+        data = JSON.parse(text);
+      } catch {
+        setToast('Could not parse that JSON');
+        return;
+      }
+      if (!data.layers) { setToast('Not a valid Lottie file'); return; }
+      const assets = (data.assets || []).filter(a => a.p && a.e === 1);
+      if (assets.length === 0) { setToast('No embedded frames — Brigand can only optimise frame-baked Lotties'); return; }
+      const w = data.w || assets[0]?.w || 0;
+      const h = data.h || assets[0]?.h || 0;
+      const dur = (data.op - data.ip) / (data.fr || 25);
+      setSourceMode('lottie');
+      setVideoMeta({
+        name: file.name,
+        duration: dur,
+        w,
+        h,
+        file,
+        lottieData: data,
+        originalSize: file.size,
+        frameCount: assets.length,
+      });
+      setTrim({ start: 0, end: dur });
+      setResult(null);
+      setDeadFrames(new Set());
+      return;
+    }
+
+    // ── Video ──
+    if (!file.type.startsWith('video/')) {
+      setToast('Drop a video (MP4/WebM) or a Lottie .json file');
       return;
     }
     const url = URL.createObjectURL(file);
@@ -174,6 +216,7 @@ const BrigandMain = ({ onEngineRoom }) => {
       URL.revokeObjectURL(url);
       return;
     }
+    setSourceMode('video');
     setVideoMeta({
       name: file.name,
       duration: v.duration,
@@ -203,15 +246,26 @@ const BrigandMain = ({ onEngineRoom }) => {
     setProgress({ done: 0, total: 0 });
     cancelRef.current = false;
     try {
-      const out = await extractFrames(videoMeta.file, {
-        fps: settings.fps,
-        scale: settings.scale / 100,
-        quality: settings.quality / 100,
-        startTime: trim.start,
-        endTime: trim.end,
-        onProgress: (done, total) => setProgress({ done, total }),
-        shouldCancel: () => cancelRef.current,
-      });
+      let out;
+      if (sourceMode === 'lottie') {
+        out = await extractLottieFrames(videoMeta.lottieData, {
+          scale: settings.scale / 100,
+          quality: settings.quality / 100,
+          fpsReduction: settings.fpsReduction,
+          onProgress: (done, total) => setProgress({ done, total }),
+          shouldCancel: () => cancelRef.current,
+        });
+      } else {
+        out = await extractFrames(videoMeta.file, {
+          fps: settings.fps,
+          scale: settings.scale / 100,
+          quality: settings.quality / 100,
+          startTime: trim.start,
+          endTime: trim.end,
+          onProgress: (done, total) => setProgress({ done, total }),
+          shouldCancel: () => cancelRef.current,
+        });
+      }
       setResult(out);
       setToast(`${out.frames.length} frames captured`);
     } catch (err) {
@@ -330,7 +384,7 @@ const BrigandMain = ({ onEngineRoom }) => {
       <header className="topbar">
         <button className="navlink" onClick={() => fileInputRef.current?.click()}>Convert</button>
         <div className="brand">BRIGAND</div>
-        <button className="navlink" onClick={onEngineRoom}>
+        <button className="navlink navlink-right" onClick={onEngineRoom}>
           Engine Room
         </button>
       </header>
@@ -340,10 +394,19 @@ const BrigandMain = ({ onEngineRoom }) => {
         <section className="col">
           <div className="plaq">Conversion controls</div>
 
-          <Slider
-            label="FPS" min={8} max={60} value={settings.fps}
-            display={settings.fps} onChange={set('fps')} disabled={converting}
-          />
+          {sourceMode === 'video' && (
+            <Slider
+              label="FPS" min={8} max={60} value={settings.fps}
+              display={settings.fps} onChange={set('fps')} disabled={converting}
+            />
+          )}
+          {sourceMode === 'lottie' && (
+            <Slider
+              label="Skip" min={1} max={4} step={1} value={settings.fpsReduction}
+              display={settings.fpsReduction === 1 ? 'Off' : `Every ${settings.fpsReduction}nd`}
+              onChange={set('fpsReduction')} disabled={converting}
+            />
+          )}
           <Slider
             label="Quality" min={10} max={100} value={settings.quality}
             display={`${settings.quality}%`} onChange={set('quality')} disabled={converting}
@@ -352,25 +415,31 @@ const BrigandMain = ({ onEngineRoom }) => {
             label="Scale" min={25} max={100} step={5} value={settings.scale}
             display={`${settings.scale}%`} onChange={set('scale')} disabled={converting}
           />
-          <Slider
-            label="Start" min={0} max={videoMeta ? videoMeta.duration : 0} step={0.1}
-            value={trim.start}
-            display={`${trim.start.toFixed(1)}s`}
-            onChange={(v) => setTrim((t) => ({ ...t, start: Math.min(v, t.end - 0.1) }))}
-            disabled={!videoMeta || converting}
-          />
-          <Slider
-            label="End" min={0} max={videoMeta ? videoMeta.duration : 0} step={0.1}
-            value={trim.end}
-            display={`${trim.end.toFixed(1)}s`}
-            onChange={(v) => setTrim((t) => ({ ...t, end: Math.max(v, t.start + 0.1) }))}
-            disabled={!videoMeta || converting}
-          />
+          {sourceMode === 'video' && (<>
+            <Slider
+              label="Start" min={0} max={videoMeta ? videoMeta.duration : 0} step={0.1}
+              value={trim.start}
+              display={`${trim.start.toFixed(1)}s`}
+              onChange={(v) => setTrim((t) => ({ ...t, start: Math.min(v, t.end - 0.1) }))}
+              disabled={!videoMeta || converting}
+            />
+            <Slider
+              label="End" min={0} max={videoMeta ? videoMeta.duration : 0} step={0.1}
+              value={trim.end}
+              display={`${trim.end.toFixed(1)}s`}
+              onChange={(v) => setTrim((t) => ({ ...t, end: Math.max(v, t.start + 0.1) }))}
+              disabled={!videoMeta || converting}
+            />
+          </>)}
 
           <div className="plaq" style={{ marginTop: 20 }}>Instruments</div>
 
           <div className="gauge-row">
-            <Gauge label="FPS" readout={settings.fps} ratio={fpsRatio} />
+            <Gauge
+              label={sourceMode === 'lottie' ? 'Skip' : 'FPS'}
+              readout={sourceMode === 'lottie' ? `÷${settings.fpsReduction}` : settings.fps}
+              ratio={sourceMode === 'lottie' ? (settings.fpsReduction - 1) / 3 : fpsRatio}
+            />
             <Gauge label="Quality" readout={`${settings.quality}%`} ratio={qualityRatio} />
             <Gauge
               label="Pressure"
@@ -379,12 +448,43 @@ const BrigandMain = ({ onEngineRoom }) => {
             />
           </div>
 
+          {sourceMode === 'lottie' && videoMeta?.originalSize && shownSize > 0 && (
+            <div className="manifest" style={{ marginTop: 12 }}>
+              <div className="man-row">
+                <span className="man-k">Before</span>
+                <span className="man-v">{formatBytes(videoMeta.originalSize)}</span>
+              </div>
+              <div className="man-row">
+                <span className="man-k">After</span>
+                <span className={`man-v ${shownSize < videoMeta.originalSize ? 'ok' : 'warn'}`}>
+                  {formatBytes(shownSize)}
+                </span>
+              </div>
+              <div className="man-row">
+                <span className="man-k">Saved</span>
+                <span className={`man-v ${shownSize < videoMeta.originalSize ? 'ok' : 'warn'}`}>
+                  {shownSize < videoMeta.originalSize
+                    ? `${Math.round((1 - shownSize / videoMeta.originalSize) * 100)}%`
+                    : '—'}
+                </span>
+              </div>
+            </div>
+          )}
+
           <div style={{ marginTop: 18 }}>
             <div className="gauge-cap" style={{ textAlign: 'center' }}>
-              {result ? 'Frames captured' : 'Frames expected'}
+              {result ? 'Frames captured' : sourceMode === 'lottie' ? 'Frames in source' : 'Frames expected'}
             </div>
             <DigitCounter
-              value={result ? keptCount : videoMeta ? Math.round(spanSecs * settings.fps) : 0}
+              value={
+                result
+                  ? keptCount
+                  : videoMeta
+                    ? sourceMode === 'lottie'
+                      ? Math.ceil(videoMeta.frameCount / settings.fpsReduction)
+                      : Math.round(spanSecs * settings.fps)
+                    : 0
+              }
             />
           </div>
         </section>
@@ -434,7 +534,7 @@ const BrigandMain = ({ onEngineRoom }) => {
                 ) : (
                   <>
                     <div className="wheel-anchor">⚓</div>
-                    <div className="wheel-text">Drop video<br />MP4 / WebM</div>
+                    <div className="wheel-text">Drop video or<br />Lottie .json</div>
                   </>
                 )}
               </div>
@@ -443,14 +543,14 @@ const BrigandMain = ({ onEngineRoom }) => {
               {converting
                 ? 'Steady as she goes…'
                 : videoMeta
-                  ? 'Drop another video to replace'
-                  : 'Click or drop a video to board'}
+                  ? 'Drop another file to replace'
+                  : 'MP4 · WebM · Lottie .json'}
             </div>
           </div>
 
           {videoMeta && !converting && (
             <button className="btn-p" onClick={convert}>
-              ⚙ Convert to Lottie
+              {sourceMode === 'lottie' ? '⚙ Optimise Lottie' : '⚙ Convert to Lottie'}
             </button>
           )}
           {converting && (
@@ -601,7 +701,7 @@ const BrigandMain = ({ onEngineRoom }) => {
       <input
         ref={fileInputRef}
         type="file"
-        accept="video/mp4,video/webm,video/quicktime"
+        accept="video/mp4,video/webm,video/quicktime,.json,application/json"
         style={{ display: 'none' }}
         onChange={(e) => {
           acceptFile(e.target.files?.[0]);
